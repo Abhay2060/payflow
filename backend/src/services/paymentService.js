@@ -6,11 +6,80 @@ const { webhookQueue } = require("../utils/webhookQueue");
 const idempotencyRedisKey = (merchantId, key) =>
   `idempotency:${merchantId}:${key}`;
 
+const canonicalize = (value) => {
+  if (Array.isArray(value)) return value.map(canonicalize);
+  if (value && typeof value === "object") {
+    return Object.fromEntries(
+      Object.keys(value).sort().map((key) => [key, canonicalize(value[key])])
+    );
+  }
+  return value;
+};
+
+const getRequestFingerprint = ({ amount, currency, metadata }) =>
+  JSON.stringify({
+    amount,
+    currency: String(currency).trim().toUpperCase(),
+    metadata: canonicalize(metadata || null),
+  });
+
+const cacheIntentResponse = async (merchantId, key, response, fingerprint) => {
+  await redis.setex(
+    idempotencyRedisKey(merchantId, key),
+    86400,
+    JSON.stringify({ ...response, _requestFingerprint: fingerprint })
+  );
+};
+
+const returnExistingIntent = async ({ row, merchantId, key, fingerprint }) => {
+  const response = formatIntent(row);
+  if (getRequestFingerprint(response) !== fingerprint) {
+    const err = new Error("Idempotency key was already used with different request parameters");
+    err.status = 409;
+    throw err;
+  }
+
+  await cacheIntentResponse(merchantId, key, response, fingerprint);
+  return { ...response, fromCache: true };
+};
+
 // ── createIntent ──────────────────────────────────────────────────────────────
 const createIntent = async ({ merchantId, amount, currency, idempotencyKey: iKey, metadata }) => {
+  const normalizedCurrency = currency.toUpperCase();
+  const normalizedMetadata = metadata || null;
+  const fingerprint = getRequestFingerprint({
+    amount,
+    currency: normalizedCurrency,
+    metadata: normalizedMetadata,
+  });
+
   const cached = await redis.get(idempotencyRedisKey(merchantId, iKey));
   if (cached) {
-    return { ...JSON.parse(cached), fromCache: true };
+    const cachedResponse = JSON.parse(cached);
+    const cachedFingerprint = cachedResponse._requestFingerprint ||
+      getRequestFingerprint(cachedResponse);
+    const response = { ...cachedResponse };
+    delete response._requestFingerprint;
+
+    if (cachedFingerprint !== fingerprint) {
+      const err = new Error("Idempotency key was already used with different request parameters");
+      err.status = 409;
+      throw err;
+    }
+
+    return { ...response, fromCache: true };
+  }
+
+  // Redis is only a cache; the database unique key remains authoritative.
+  // This lookup also makes replay behavior consistent after cancellation or cache expiry.
+  const existing = await pool.query(
+    `SELECT * FROM payment_intents WHERE merchant_id = $1 AND idempotency_key = $2`,
+    [merchantId, iKey]
+  );
+  if (existing.rows.length > 0) {
+    return returnExistingIntent({
+      row: existing.rows[0], merchantId, key: iKey, fingerprint,
+    });
   }
 
   const expiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
@@ -19,14 +88,28 @@ const createIntent = async ({ merchantId, amount, currency, idempotencyKey: iKey
     `INSERT INTO payment_intents
        (merchant_id, amount, currency, status, idempotency_key, metadata, expires_at)
      VALUES ($1, $2, $3, 'created', $4, $5, $6)
+     ON CONFLICT (merchant_id, idempotency_key) DO NOTHING
      RETURNING *`,
-    [merchantId, amount, currency.toUpperCase(), iKey, metadata ? JSON.stringify(metadata) : null, expiresAt]
+    [merchantId, amount, normalizedCurrency, iKey, normalizedMetadata ? JSON.stringify(normalizedMetadata) : null, expiresAt]
   );
+
+  if (result.rows.length === 0) {
+    const conflict = await pool.query(
+      `SELECT * FROM payment_intents WHERE merchant_id = $1 AND idempotency_key = $2`,
+      [merchantId, iKey]
+    );
+    if (conflict.rows.length === 0) {
+      throw new Error("Could not resolve concurrent idempotency request");
+    }
+    return returnExistingIntent({
+      row: conflict.rows[0], merchantId, key: iKey, fingerprint,
+    });
+  }
 
   const intent = result.rows[0];
   const response = formatIntent(intent);
 
-  await redis.setex(idempotencyRedisKey(merchantId, iKey), 86400, JSON.stringify(response));
+  await cacheIntentResponse(merchantId, iKey, response, fingerprint);
 
   return response;
 };

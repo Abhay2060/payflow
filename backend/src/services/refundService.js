@@ -3,66 +3,76 @@ const processorService = require("./processorService");
 
 // ── createRefund ──────────────────────────────────────────────────────────────
 const createRefund = async ({ transactionId, merchantId, amount, reason }) => {
-  // 1. Find transaction — must belong to this merchant
-  const txnResult = await pool.query(
-    `SELECT * FROM transactions WHERE id = $1 AND merchant_id = $2`,
-    [transactionId, merchantId]
-  );
+  let transaction;
+  let refund;
+  const reservationClient = await pool.connect();
 
-  if (txnResult.rows.length === 0) {
-    const err = new Error("Transaction not found");
-    err.status = 404;
-    throw err;
-  }
+  try {
+    await reservationClient.query("BEGIN");
 
-  const transaction = txnResult.rows[0];
-
-  // 2. Only succeeded transactions can be refunded
-  if (transaction.status !== "succeeded") {
-    const err = new Error(`Cannot refund a transaction with status '${transaction.status}'`);
-    err.status = 409;
-    throw err;
-  }
-
-  // 3. Calculate how much has already been refunded
-  //    SUM of all succeeded refunds for this transaction
-  const refundedResult = await pool.query(
-    `SELECT COALESCE(SUM(amount), 0) AS total_refunded
-     FROM refunds
-     WHERE transaction_id = $1 AND status = 'succeeded'`,
-    [transactionId]
-  );
-
-  const alreadyRefunded = parseInt(refundedResult.rows[0].total_refunded);
-  const available = transaction.amount - alreadyRefunded;
-
-  if (amount > available) {
-    const err = new Error(
-      `Refund amount ${amount} exceeds available balance ${available}`
+    // Lock the transaction so simultaneous refunds cannot spend the same balance.
+    const txnResult = await reservationClient.query(
+      `SELECT * FROM transactions WHERE id = $1 AND merchant_id = $2 FOR UPDATE`,
+      [transactionId, merchantId]
     );
-    err.status = 422;
-    throw err;
+
+    if (txnResult.rows.length === 0) {
+      const err = new Error("Transaction not found");
+      err.status = 404;
+      throw err;
+    }
+
+    transaction = txnResult.rows[0];
+
+    if (transaction.status !== "succeeded") {
+      const err = new Error(`Cannot refund a transaction with status '${transaction.status}'`);
+      err.status = 409;
+      throw err;
+    }
+
+    // Pending refunds reserve balance until the processor marks them succeeded or failed.
+    const refundedResult = await reservationClient.query(
+      `SELECT COALESCE(SUM(amount), 0) AS total_refunded
+       FROM refunds
+       WHERE transaction_id = $1 AND status IN ('pending', 'succeeded')`,
+      [transactionId]
+    );
+
+    const alreadyRefunded = parseInt(refundedResult.rows[0].total_refunded, 10);
+    const available = transaction.amount - alreadyRefunded;
+
+    if (amount > available) {
+      const err = new Error(
+        `Refund amount ${amount} exceeds available balance ${available}`
+      );
+      err.status = 422;
+      throw err;
+    }
+
+    const refundResult = await reservationClient.query(
+      `INSERT INTO refunds (transaction_id, merchant_id, amount, reason, status)
+       VALUES ($1, $2, $3, $4, 'pending')
+       RETURNING *`,
+      [transactionId, merchantId, amount, reason]
+    );
+    refund = refundResult.rows[0];
+
+    await reservationClient.query(
+      `INSERT INTO transaction_events
+         (transaction_id, event_type, from_status, to_status, payload)
+       VALUES ($1, 'refund_initiated', NULL, 'pending', $2)`,
+      [transactionId, JSON.stringify({ refundId: refund.id, amount, reason })]
+    );
+
+    await reservationClient.query("COMMIT");
+  } catch (error) {
+    await reservationClient.query("ROLLBACK");
+    throw error;
+  } finally {
+    reservationClient.release();
   }
 
-  // 4. Create refund record with status 'pending'
-  const refundResult = await pool.query(
-    `INSERT INTO refunds (transaction_id, merchant_id, amount, reason, status)
-     VALUES ($1, $2, $3, $4, 'pending')
-     RETURNING *`,
-    [transactionId, merchantId, amount, reason]
-  );
-
-  const refund = refundResult.rows[0];
-
-  // 5. Log event — refund initiated
-  await pool.query(
-    `INSERT INTO transaction_events
-       (transaction_id, event_type, from_status, to_status, payload)
-     VALUES ($1, 'refund_initiated', NULL, 'pending', $2)`,
-    [transactionId, JSON.stringify({ refundId: refund.id, amount, reason })]
-  );
-
-  // 6. Call mock processor
+  // The committed pending row reserves this amount while the processor runs.
   const processorResult = await processorService.refund(
     amount,
     transaction.currency,
@@ -70,46 +80,57 @@ const createRefund = async ({ transactionId, merchantId, amount, reason }) => {
   );
 
   const finalStatus = processorResult.success ? "succeeded" : "failed";
+  const finalizeClient = await pool.connect();
+  let updatedRefund;
 
-  // 7. Update refund record with final status
-  const updatedRefund = await pool.query(
-    `UPDATE refunds
-     SET status         = $1,
-         gateway_ref    = $2,
-         gateway_response = $3,
-         failure_code   = $4,
-         failure_message = $5,
-         updated_at     = NOW()
-     WHERE id = $6
-     RETURNING *`,
-    [
-      finalStatus,
-      processorResult.success ? processorResult.gatewayRef : null,
-      JSON.stringify(processorResult.raw),
-      processorResult.success ? null : processorResult.failureCode,
-      processorResult.success ? null : processorResult.failureMessage,
-      refund.id,
-    ]
-  );
+  try {
+    await finalizeClient.query("BEGIN");
+    const updateResult = await finalizeClient.query(
+      `UPDATE refunds
+       SET status           = $1,
+           gateway_ref      = $2,
+           gateway_response = $3,
+           failure_code     = $4,
+           failure_message  = $5,
+           updated_at       = NOW()
+       WHERE id = $6
+       RETURNING *`,
+      [
+        finalStatus,
+        processorResult.success ? processorResult.gatewayRef : null,
+        JSON.stringify(processorResult.raw),
+        processorResult.success ? null : processorResult.failureCode,
+        processorResult.success ? null : processorResult.failureMessage,
+        refund.id,
+      ]
+    );
+    updatedRefund = updateResult.rows[0];
 
-  // 8. Log event — refund completed
-  await pool.query(
-    `INSERT INTO transaction_events
-       (transaction_id, event_type, from_status, to_status, payload)
-     VALUES ($1, 'refund_completed', 'pending', $2, $3)`,
-    [
-      transactionId,
-      finalStatus,
-      JSON.stringify({
-        refundId: refund.id,
-        amount,
-        gatewayRef: processorResult.success ? processorResult.gatewayRef : null,
-        failureCode: processorResult.success ? null : processorResult.failureCode,
-      }),
-    ]
-  );
+    await finalizeClient.query(
+      `INSERT INTO transaction_events
+         (transaction_id, event_type, from_status, to_status, payload)
+       VALUES ($1, 'refund_completed', 'pending', $2, $3)`,
+      [
+        transactionId,
+        finalStatus,
+        JSON.stringify({
+          refundId: refund.id,
+          amount,
+          gatewayRef: processorResult.success ? processorResult.gatewayRef : null,
+          failureCode: processorResult.success ? null : processorResult.failureCode,
+        }),
+      ]
+    );
 
-  return formatRefund(updatedRefund.rows[0]);
+    await finalizeClient.query("COMMIT");
+  } catch (error) {
+    await finalizeClient.query("ROLLBACK");
+    throw error;
+  } finally {
+    finalizeClient.release();
+  }
+
+  return formatRefund(updatedRefund);
 };
 
 // ── listRefunds ───────────────────────────────────────────────────────────────
