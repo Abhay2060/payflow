@@ -5,11 +5,11 @@ const register = async (req, res, next) => {
     const { name, email, password } = req.body;
 
     const errors = [];
-    if (!name || name.trim().length === 0) errors.push("name is required");
-    if (!email) errors.push("email is required");
-    if (!password) errors.push("password is required");
-    if (email && !/^\S+@\S+\.\S+$/.test(email)) errors.push("email must be valid");
-    if (password && password.length < 8) errors.push("password must be at least 8 characters");
+    if (typeof name !== "string" || name.trim().length === 0) errors.push("name must be a non-empty string");
+    if (typeof email !== "string" || !email.trim()) errors.push("email must be a non-empty string");
+    else if (!/^\S+@\S+\.\S+$/.test(email)) errors.push("email must be valid");
+    if (typeof password !== "string") errors.push("password must be a string");
+    else if (password.length < 8) errors.push("password must be at least 8 characters");
 
     if (errors.length > 0) return res.status(400).json({ error: errors.join(", ") });
 
@@ -27,7 +27,9 @@ const register = async (req, res, next) => {
 const login = async (req, res, next) => {
   try {
     const { email, password } = req.body;
-    if (!email || !password) return res.status(400).json({ error: "email and password are required" });
+    if (typeof email !== "string" || !email.trim() || typeof password !== "string" || !password) {
+      return res.status(400).json({ error: "email and password must be non-empty strings" });
+    }
     const result = await authService.login({ email, password });
     res.status(200).json(result);
   } catch (error) {

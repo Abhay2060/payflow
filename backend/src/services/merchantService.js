@@ -25,8 +25,8 @@ const updateMe = async (merchantId, { name, webhookUrl }) => {
   let idx = 1;
 
   if (name !== undefined) {
-    if (!name || name.trim().length === 0) {
-      const err = new Error("Name cannot be empty");
+    if (typeof name !== "string" || name.trim().length === 0) {
+      const err = new Error("Name must be a non-empty string");
       err.status = 400;
       throw err;
     }
@@ -35,6 +35,11 @@ const updateMe = async (merchantId, { name, webhookUrl }) => {
   }
 
   if (webhookUrl !== undefined) {
+    if (webhookUrl !== null && typeof webhookUrl !== "string") {
+      const err = new Error("webhookUrl must be a string or null");
+      err.status = 400;
+      throw err;
+    }
     if (webhookUrl !== null && webhookUrl !== "") {
       try { new URL(webhookUrl); } catch {
         const err = new Error("webhookUrl must be a valid URL");
