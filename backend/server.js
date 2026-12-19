@@ -1,8 +1,10 @@
 require("dotenv").config();
 
 const express = require("express");
-const { connectDB } = require("./src/config/db");
-const { connectRedis } = require("./src/config/redis");
+const { pool, connectDB } = require("./src/config/db");
+const { redis, connectRedis } = require("./src/config/redis");
+const { webhookQueue } = require("./src/utils/webhookQueue");
+const { startWebhookWorker, stopWebhookWorker } = require("./workers/webhookWorker");
 const errorHandler = require("./src/middleware/errorHandler");
 const cors = require("cors");
 
@@ -35,12 +37,38 @@ app.use((req, res) => {
 app.use(errorHandler);
 
 const PORT = process.env.PORT || 5000;
+let server;
 
 const start = async () => {
   await connectDB();
   await connectRedis();
-  app.listen(PORT,"0.0.0.0", () => console.log(`Server running on port ${PORT}`));
+
+  if (process.env.EMBEDDED_WORKER !== "false") {
+    startWebhookWorker();
+  }
+
+  server = app.listen(PORT, "0.0.0.0", () => console.log(`Server running on port ${PORT}`));
 };
+
+const shutdown = async (signal) => {
+  console.log(`${signal} received. Shutting down...`);
+  try {
+    await stopWebhookWorker();
+    await webhookQueue.close();
+    if (server) {
+      await new Promise((resolve) => server.close(resolve));
+    }
+    await redis.quit().catch(() => {});
+    await pool.end();
+    process.exit(0);
+  } catch (error) {
+    console.error("Shutdown failed:", error);
+    process.exit(1);
+  }
+};
+
+process.on("SIGTERM", () => shutdown("SIGTERM"));
+process.on("SIGINT", () => shutdown("SIGINT"));
 
 start().catch((error) => {
   console.error("Server startup failed:", error);

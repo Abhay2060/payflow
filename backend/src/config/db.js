@@ -6,6 +6,11 @@ const pool = new Pool({
   connectionString: process.env.DATABASE_URL,
 });
 
+// Prevent unhandled error events when idle connections close (e.g. Neon auto-suspend)
+pool.on("error", (err) => {
+  console.error("Unexpected PostgreSQL pool error:", err.message);
+});
+
 const connectDB = async () => {
   // query() sends a raw SQL string to Postgres and returns the result
   await pool.query("SELECT 1");
