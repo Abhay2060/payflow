@@ -2,6 +2,8 @@ const { pool } = require("../config/db");
 const { redis } = require("../config/redis");
 const processorService = require("./processorService");
 const { webhookQueue } = require("../utils/webhookQueue");
+const { getPagination } = require("../utils/pagination");
+const { getDateRange } = require("../utils/dateFilters");
 
 const idempotencyRedisKey = (merchantId, key) =>
   `idempotency:${merchantId}:${key}`;
@@ -275,10 +277,11 @@ const cancelIntent = async ({ intentId, merchantId }) => {
 };
 
 // ── listIntents ───────────────────────────────────────────────────────────────
-const listIntents = async ({ merchantId, status, fromDate, toDate, page = 1, limit = 20 }) => {
+const listIntents = async ({ merchantId, status, fromDate, toDate, page, limit }) => {
   const conditions = ["merchant_id = $1"];
   const values = [merchantId];
   let idx = 2;
+  const dateRange = getDateRange(fromDate, toDate);
 
   if (status) {
     const valid = ["created", "processing", "succeeded", "failed", "cancelled"];
@@ -291,13 +294,11 @@ const listIntents = async ({ merchantId, status, fromDate, toDate, page = 1, lim
     values.push(status);
   }
 
-  if (fromDate) { conditions.push(`created_at >= $${idx++}`); values.push(new Date(fromDate)); }
-  if (toDate)   { conditions.push(`created_at <= $${idx++}`); values.push(new Date(toDate)); }
+  if (dateRange.fromDate) { conditions.push(`created_at >= $${idx++}`); values.push(dateRange.fromDate); }
+  if (dateRange.toDate)   { conditions.push(`created_at <= $${idx++}`); values.push(dateRange.toDate); }
 
   const where = conditions.join(" AND ");
-  const safeLimit = Math.min(parseInt(limit), 100);
-  const safePage  = Math.max(parseInt(page), 1);
-  const offset    = (safePage - 1) * safeLimit;
+  const pagination = getPagination({ page, limit });
 
   const countResult = await pool.query(
     `SELECT COUNT(*) FROM payment_intents WHERE ${where}`, values
@@ -307,12 +308,17 @@ const listIntents = async ({ merchantId, status, fromDate, toDate, page = 1, lim
 
   const dataResult = await pool.query(
     `SELECT * FROM payment_intents WHERE ${where} ORDER BY created_at DESC LIMIT $${idx++} OFFSET $${idx++}`,
-    [...values, safeLimit, offset]
+    [...values, pagination.limit, pagination.offset]
   );
 
   return {
     data: dataResult.rows.map(formatIntent),
-    pagination: { total, page: safePage, limit: safeLimit, totalPages: Math.ceil(total / safeLimit) },
+    pagination: {
+      total,
+      page: pagination.page,
+      limit: pagination.limit,
+      totalPages: Math.ceil(total / pagination.limit),
+    },
   };
 };
 

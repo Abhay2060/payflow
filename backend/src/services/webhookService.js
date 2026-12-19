@@ -1,7 +1,8 @@
 const { pool } = require("../config/db");
+const { getPagination } = require("../utils/pagination");
 
 // ── listDeliveries ────────────────────────────────────────────────────────────
-const listDeliveries = async ({ merchantId, status, page = 1, limit = 20 }) => {
+const listDeliveries = async ({ merchantId, status, page, limit }) => {
   const conditions = ["merchant_id = $1"];
   const values = [merchantId];
   let idx = 2;
@@ -18,9 +19,7 @@ const listDeliveries = async ({ merchantId, status, page = 1, limit = 20 }) => {
   }
 
   const where = conditions.join(" AND ");
-  const safeLimit = Math.min(parseInt(limit), 100);
-  const safePage  = Math.max(parseInt(page), 1);
-  const offset    = (safePage - 1) * safeLimit;
+  const pagination = getPagination({ page, limit });
 
   const countResult = await pool.query(
     `SELECT COUNT(*) FROM webhook_deliveries WHERE ${where}`, values
@@ -33,12 +32,17 @@ const listDeliveries = async ({ merchantId, status, page = 1, limit = 20 }) => {
      WHERE ${where}
      ORDER BY created_at DESC
      LIMIT $${idx++} OFFSET $${idx++}`,
-    [...values, safeLimit, offset]
+    [...values, pagination.limit, pagination.offset]
   );
 
   return {
     data: dataResult.rows.map(formatDelivery),
-    pagination: { total, page: safePage, limit: safeLimit, totalPages: Math.ceil(total / safeLimit) },
+    pagination: {
+      total,
+      page: pagination.page,
+      limit: pagination.limit,
+      totalPages: Math.ceil(total / pagination.limit),
+    },
   };
 };
 

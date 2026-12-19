@@ -1,6 +1,7 @@
 const jwt = require("jsonwebtoken");
 const bcrypt = require("bcryptjs");
 const { pool } = require("../config/db");
+const { UUID_PATTERN } = require("./validateUuid");
 
 // ── JWT gatekeeper ────────────────────────────────────────────────────────────
 const protectJWT = async (req, res, next) => {
@@ -55,6 +56,10 @@ const protectApiKey = async (req, res, next) => {
 
     if (!merchantId) {
       return res.status(401).json({ error: "X-Merchant-ID header is required" });
+    }
+
+    if (!UUID_PATTERN.test(merchantId)) {
+      return res.status(400).json({ error: "X-Merchant-ID must be a valid UUID" });
     }
 
     const providedKey = authHeader.split(" ")[1];

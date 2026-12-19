@@ -4,9 +4,13 @@ const { protectJWT } = require("../middleware/auth");
 const { getMe, updateMe, rotateApiKey } = require("../controllers/merchantController");
 const { getStats } = require("../services/merchantService");
 const webhookService = require("../services/webhookService");
+const { getPagination } = require("../utils/pagination");
+const { getDateRange } = require("../utils/dateFilters");
+const { validateUuidParam } = require("../middleware/validateUuid");
 const { pool } = require("../config/db");
 
 router.use(protectJWT);
+router.param("id", validateUuidParam("id"));
 router.get("/me", getMe);
 
 router.get("/me/stats", async (req, res, next) => {
@@ -23,19 +27,24 @@ router.get("/me/payment-intents", async (req, res, next) => {
   try {
     const merchantId = req.merchant.id;
     const { status, from_date, to_date, page = 1, limit = 15 } = req.query;
+    const validStatuses = ["created", "processing", "succeeded", "failed", "cancelled"];
+    if (status && !validStatuses.includes(status)) {
+      return res.status(400).json({
+        error: `Invalid status. Must be one of: ${validStatuses.join(", ")}`,
+      });
+    }
+    const dateRange = getDateRange(from_date, to_date);
 
     const conditions = ["merchant_id = $1"];
     const values = [merchantId];
     let idx = 2;
 
     if (status) { conditions.push(`status = $${idx++}`); values.push(status); }
-    if (from_date) { conditions.push(`created_at >= $${idx++}`); values.push(new Date(from_date)); }
-    if (to_date) { conditions.push(`created_at <= $${idx++}`); values.push(new Date(to_date)); }
+    if (dateRange.fromDate) { conditions.push(`created_at >= $${idx++}`); values.push(dateRange.fromDate); }
+    if (dateRange.toDate) { conditions.push(`created_at <= $${idx++}`); values.push(dateRange.toDate); }
 
     const where = conditions.join(" AND ");
-    const safeLimit = Math.min(parseInt(limit), 100);
-    const safePage = Math.max(parseInt(page), 1);
-    const offset = (safePage - 1) * safeLimit;
+    const pagination = getPagination({ page, limit }, { defaultLimit: 15 });
 
     const countResult = await pool.query(
       `SELECT COUNT(*) FROM payment_intents WHERE ${where}`, values
@@ -44,14 +53,16 @@ router.get("/me/payment-intents", async (req, res, next) => {
 
     const dataResult = await pool.query(
       `SELECT * FROM payment_intents WHERE ${where} ORDER BY created_at DESC LIMIT $${idx++} OFFSET $${idx++}`,
-      [...values, safeLimit, offset]
+      [...values, pagination.limit, pagination.offset]
     );
 
     res.status(200).json({
       data: dataResult.rows,
       pagination: {
-        total, page: safePage, limit: safeLimit,
-        totalPages: Math.ceil(total / safeLimit),
+        total,
+        page: pagination.page,
+        limit: pagination.limit,
+        totalPages: Math.ceil(total / pagination.limit),
       },
     });
   } catch (error) {

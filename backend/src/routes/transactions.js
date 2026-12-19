@@ -1,6 +1,7 @@
 const express = require("express");
 const router = express.Router();
 const { protectApiKey } = require("../middleware/auth");
+const { validateUuidParam } = require("../middleware/validateUuid");
 const {
   createRefund,
   listRefunds,
@@ -10,6 +11,7 @@ const {
 
 // All transaction routes use API key auth — same as payment intents
 router.use(protectApiKey);
+router.param("id", validateUuidParam("id"));
 
 // GET  /transactions/:id               — full transaction detail + refunds + events
 // GET  /transactions/:id/refunds       — list all refunds for this transaction

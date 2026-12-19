@@ -15,17 +15,15 @@ const errorHandler = (err, req, res, next) => {
   }
 
   const status = err.status || err.statusCode || 500;
-  const message = err.message || "Internal Server Error";
+  const isServerError = status >= 500;
+  const message = isServerError ? "Internal Server Error" : (err.message || "Request failed");
 
-  if (process.env.NODE_ENV === "development") {
+  if (process.env.NODE_ENV === "development" || isServerError) {
     console.error(`[${req.method}] ${req.path} → ${status}: ${message}`);
     if (err.stack) console.error(err.stack);
   }
 
-  res.status(status).json({
-    error: message,
-    ...(process.env.NODE_ENV === "development" && { stack: err.stack }),
-  });
+  res.status(status).json({ error: message });
 };
 
 module.exports = errorHandler;
