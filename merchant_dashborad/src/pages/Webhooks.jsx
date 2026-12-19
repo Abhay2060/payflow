@@ -84,7 +84,7 @@ const Webhooks = () => {
                       ) : "—"}
                     </td>
                     <td className="text-center">{d.attemptNumber}</td>
-                    <td className="text-xs text-base-content/60">{formatDate(d.created_at)}</td>
+                    <td className="text-xs text-base-content/60">{formatDate(d.createdAt)}</td>
                     <td>{expanded === d.id ? "▲" : "▼"}</td>
                   </tr>
 

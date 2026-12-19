@@ -3,6 +3,7 @@ const router = express.Router();
 const { protectJWT } = require("../middleware/auth");
 const { getMe, updateMe, rotateApiKey } = require("../controllers/merchantController");
 const { getStats } = require("../services/merchantService");
+const webhookService = require("../services/webhookService");
 const { pool } = require("../config/db");
 
 router.use(protectJWT);
@@ -114,31 +115,13 @@ router.get("/me/transactions/:id", async (req, res, next) => {
 router.get("/me/webhooks", async (req, res, next) => {
   try {
     const { status, page = 1, limit = 15 } = req.query;
-    const conditions = ["merchant_id = $1"];
-    const values = [req.merchant.id];
-    let idx = 2;
-
-    if (status) { conditions.push(`status = $${idx++}`); values.push(status); }
-
-    const where = conditions.join(" AND ");
-    const safeLimit = Math.min(parseInt(limit), 100);
-    const safePage = Math.max(parseInt(page), 1);
-    const offset = (safePage - 1) * safeLimit;
-
-    const countResult = await pool.query(
-      `SELECT COUNT(*) FROM webhook_deliveries WHERE ${where}`, values
-    );
-    const total = parseInt(countResult.rows[0].count);
-
-    const dataResult = await pool.query(
-      `SELECT * FROM webhook_deliveries WHERE ${where} ORDER BY created_at DESC LIMIT $${idx++} OFFSET $${idx++}`,
-      [...values, safeLimit, offset]
-    );
-
-    res.status(200).json({
-      data: dataResult.rows,
-      pagination: { total, page: safePage, limit: safeLimit, totalPages: Math.ceil(total / safeLimit) },
+    const result = await webhookService.listDeliveries({
+      merchantId: req.merchant.id,
+      status,
+      page,
+      limit,
     });
+    res.status(200).json(result);
   } catch (error) {
     next(error);
   }
