@@ -2,17 +2,17 @@ const jwt = require("jsonwebtoken");
 const bcrypt = require("bcryptjs");
 const { pool } = require("../config/db");
 const { UUID_PATTERN } = require("./validateUuid");
+const { AUTH_COOKIE_NAME, parseCookies } = require("../utils/cookies");
 
 // ── JWT gatekeeper ────────────────────────────────────────────────────────────
 const protectJWT = async (req, res, next) => {
   try {
-    const authHeader = req.headers.authorization;
+    const cookies = parseCookies(req.headers.cookie);
+    const token = cookies[AUTH_COOKIE_NAME];
 
-    if (!authHeader || !authHeader.startsWith("Bearer ")) {
+    if (!token) {
       return res.status(401).json({ error: "No token provided" });
     }
-
-    const token = authHeader.split(" ")[1];
 
     let decoded;
     try {

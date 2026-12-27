@@ -7,6 +7,7 @@ CREATE TABLE IF NOT EXISTS refunds (
   merchant_id    UUID         NOT NULL REFERENCES merchants(id) ON DELETE CASCADE,
   amount         INTEGER      NOT NULL CHECK (amount > 0),
   reason         VARCHAR(100) NOT NULL CHECK (reason IN ('requested_by_customer', 'duplicate', 'fraudulent')),
+  idempotency_key VARCHAR(255) NULL,
   status         VARCHAR(20)  NOT NULL DEFAULT 'pending'
                               CHECK (status IN ('pending', 'processing', 'succeeded', 'failed')),
   gateway_ref    VARCHAR(255) NULL,
@@ -20,6 +21,9 @@ CREATE TABLE IF NOT EXISTS refunds (
 CREATE INDEX IF NOT EXISTS idx_refunds_transaction_id ON refunds (transaction_id);
 CREATE INDEX IF NOT EXISTS idx_refunds_merchant_id    ON refunds (merchant_id);
 CREATE INDEX IF NOT EXISTS idx_refunds_status         ON refunds (status);
+CREATE UNIQUE INDEX IF NOT EXISTS uq_refunds_merchant_idempotency
+  ON refunds (merchant_id, idempotency_key)
+  WHERE idempotency_key IS NOT NULL;
 
 -- ── transaction_events ────────────────────────────────────────────────────────
 -- Append-only audit log. Every state change on a transaction creates one row here.

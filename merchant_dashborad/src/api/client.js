@@ -2,24 +2,21 @@ import axios from "axios";
 
 const BASE_URL = import.meta.env.VITE_API_URL || "http://localhost:5000";
 
-export const api = axios.create({ baseURL: BASE_URL });
-
-api.interceptors.request.use((config) => {
-  const token = localStorage.getItem("token");
-  if (token) config.headers.Authorization = `Bearer ${token}`;
-  return config;
+export const api = axios.create({
+  baseURL: BASE_URL,
+  withCredentials: true,
 });
 
 api.interceptors.response.use(
   (res) => res,
   (err) => {
-    if (err.response?.status === 401) {
-      const token = localStorage.getItem("token");
-      if (token) {
-        localStorage.removeItem("token");
-        localStorage.removeItem("merchant");
-        window.location.href = "/login";
-      }
+    const skipAuthRedirect = Boolean(err.config?.skipAuthRedirect);
+    const onAuthPage =
+      window.location.pathname === "/login" ||
+      window.location.pathname === "/register";
+
+    if (err.response?.status === 401 && !skipAuthRedirect && !onAuthPage) {
+      window.location.href = "/login";
     }
     return Promise.reject(err);
   }
@@ -27,15 +24,16 @@ api.interceptors.response.use(
 
 // ── Auth ──────────────────────────────────────────────────────────────────────
 export const authAPI = {
-  register: (data) => api.post("/auth/register", data),
-  login:    (data) => api.post("/auth/login", data),
+  register: (data) => api.post("/auth/register", data, { skipAuthRedirect: true }),
+  login:    (data) => api.post("/auth/login", data, { skipAuthRedirect: true }),
+  logout:   ()     => api.post("/auth/logout", {}, { skipAuthRedirect: true }),
 };
 
 // ── Merchant ──────────────────────────────────────────────────────────────────
 export const merchantAPI = {
-  getMe:     ()     => api.get("/merchants/me"),
-  updateMe:  (data) => api.patch("/merchants/me", data),
-  rotateKey: ()     => api.post("/merchants/me/rotate-key"),
+  getMe:     (config) => api.get("/merchants/me", config),
+  updateMe:  (data)   => api.patch("/merchants/me", data),
+  rotateKey: ()       => api.post("/merchants/me/rotate-key"),
 };
 
 // ── Stats (JWT) ───────────────────────────────────────────────────────────────

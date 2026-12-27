@@ -1,6 +1,7 @@
 import { BrowserRouter, Routes, Route, Navigate } from "react-router-dom";
 import { AuthProvider, useAuth } from "./context/AuthContext";
 import { Layout } from "./components/Layout";
+import { LoadingSpinner } from "./components/ui";
 
 import Login from "./pages/Login";
 import Register from "./pages/Register";
@@ -10,19 +11,19 @@ import TransactionDetail from "./pages/TransactionDetail";
 import Webhooks from "./pages/Webhooks";
 import Settings from "./pages/Settings";
 
-// Reads token directly from localStorage — no state dependency
+// Hydrates session from HttpOnly cookie via AuthContext
 const ProtectedRoute = ({ children }) => {
-  const token = localStorage.getItem("token");
-  const merchant = localStorage.getItem("merchant");
-  if (!token || !merchant) return <Navigate to="/login" replace />;
+  const { merchant, authLoading } = useAuth();
+  if (authLoading) return <LoadingSpinner />;
+  if (!merchant) return <Navigate to="/login" replace />;
   return children;
 };
 
 // Redirect logged-in users away from login/register
 const GuestRoute = ({ children }) => {
-  const token = localStorage.getItem("token");
-  const merchant = localStorage.getItem("merchant");
-  if (token && merchant) return <Navigate to="/dashboard" replace />;
+  const { merchant, authLoading } = useAuth();
+  if (authLoading) return <LoadingSpinner />;
+  if (merchant) return <Navigate to="/dashboard" replace />;
   return children;
 };
 

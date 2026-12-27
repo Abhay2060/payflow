@@ -8,25 +8,40 @@ const crypto = require("crypto");
 const { pool } = require("../src/config/db");
 const { getConnection } = require("../src/utils/webhookQueue");
 
-// ── HMAC signing ──────────────────────────────────────────────────────────────
-const signPayload = (payload) => {
+const MAX_RESPONSE_BODY_LENGTH = 4096;
+
+// ── Helpers ───────────────────────────────────────────────────────────────────
+const signPayload = (rawBody) => {
   const secret = process.env.WEBHOOK_SECRET || process.env.JWT_SECRET;
   return crypto
     .createHmac("sha256", secret)
-    .update(JSON.stringify(payload))
+    .update(rawBody)
     .digest("hex");
+};
+
+const formatResponseBody = (data) => {
+  if (data === undefined || data === null) return null;
+  const text = typeof data === "string" ? data : JSON.stringify(data);
+  if (text.length <= MAX_RESPONSE_BODY_LENGTH) return text;
+  return `${text.slice(0, MAX_RESPONSE_BODY_LENGTH)}\n...[truncated]`;
 };
 
 const processWebhookJob = async (job) => {
   const { merchantId, paymentIntentId, eventType, webhookUrl, data } = job.data;
 
+  // Reuse the same event ID and timestamp across retries so payload and signature stay identical.
+  const eventId = job.data.eventId || `evt_${job.id}`;
+  const createdAt = job.data.createdAt || new Date(job.timestamp || Date.now()).toISOString();
+
   const payload = {
+    id: eventId,
     event: eventType,
-    createdAt: new Date().toISOString(),
+    createdAt,
     data,
   };
 
-  const signature = signPayload(payload);
+  const rawBody = JSON.stringify(payload);
+  const signature = signPayload(rawBody);
 
   // Insert delivery record as pending before attempting
   const deliveryResult = await pool.query(
@@ -39,7 +54,7 @@ const processWebhookJob = async (job) => {
       paymentIntentId,
       eventType,
       webhookUrl,
-      JSON.stringify(payload),
+      rawBody,
       job.attemptsMade + 1,
     ]
   );
@@ -51,35 +66,34 @@ const processWebhookJob = async (job) => {
   let deliveryStatus = "failed";
 
   try {
-    const response = await axios.post(webhookUrl, payload, {
+    const response = await axios.post(webhookUrl, rawBody, {
       headers: {
         "Content-Type": "application/json",
         "X-Gateway-Signature": signature,
         "X-Gateway-Event": eventType,
+        "X-Gateway-Event-Id": eventId,
+        "X-Gateway-Delivery-Id": deliveryId,
+        "X-Gateway-Timestamp": createdAt,
       },
       timeout: 10000,
     });
 
     responseStatus = response.status;
-    responseBody = typeof response.data === "string"
-      ? response.data
-      : JSON.stringify(response.data);
+    responseBody = formatResponseBody(response.data);
 
     if (response.status >= 200 && response.status < 300) {
       deliveryStatus = "delivered";
     }
 
-    console.log(`[webhook] ${eventType} → ${webhookUrl} → ${response.status}`);
+    console.log(`[webhook] ${eventType} (${eventId}) → ${webhookUrl} → ${response.status}`);
   } catch (err) {
     if (err.response) {
       responseStatus = err.response.status;
-      responseBody = typeof err.response.data === "string"
-        ? err.response.data
-        : JSON.stringify(err.response.data);
-      console.error(`[webhook] ${eventType} → ${webhookUrl} → ${responseStatus} (failed)`);
+      responseBody = formatResponseBody(err.response.data);
+      console.error(`[webhook] ${eventType} (${eventId}) → ${webhookUrl} → ${responseStatus} (failed)`);
     } else {
-      responseBody = err.message;
-      console.error(`[webhook] ${eventType} → ${webhookUrl} → network error: ${err.message}`);
+      responseBody = formatResponseBody(err.message);
+      console.error(`[webhook] ${eventType} (${eventId}) → ${webhookUrl} → network error: ${err.message}`);
     }
 
     await pool.query(

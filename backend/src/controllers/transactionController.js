@@ -5,6 +5,7 @@ const createRefund = async (req, res, next) => {
   try {
     const { id: transactionId } = req.params;
     const { amount, reason } = req.body;
+    const rawIdempotencyKey = req.body.idempotencyKey ?? req.headers["idempotency-key"];
     const merchantId = req.merchant.id;
 
     const errors = [];
@@ -24,18 +25,31 @@ const createRefund = async (req, res, next) => {
       errors.push(`reason must be one of: ${validReasons.join(", ")}`);
     }
 
+    let idempotencyKey = null;
+    if (rawIdempotencyKey !== undefined && rawIdempotencyKey !== null) {
+      if (typeof rawIdempotencyKey !== "string" || !rawIdempotencyKey.trim()) {
+        errors.push("idempotencyKey must be a non-empty string");
+      } else if (rawIdempotencyKey.trim().length > 255) {
+        errors.push("idempotencyKey must be at most 255 characters");
+      } else {
+        idempotencyKey = rawIdempotencyKey.trim();
+      }
+    }
+
     if (errors.length > 0) {
       return res.status(422).json({ error: errors.join(", ") });
     }
 
-    const refund = await refundService.createRefund({
+    const result = await refundService.createRefund({
       transactionId,
       merchantId,
       amount,
       reason,
+      idempotencyKey,
     });
 
-    res.status(201).json({ refund });
+    const { fromIdempotency, ...refund } = result;
+    res.status(fromIdempotency ? 200 : 201).json({ refund });
   } catch (error) {
     next(error);
   }

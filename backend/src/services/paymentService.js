@@ -1,3 +1,4 @@
+const crypto = require("crypto");
 const { pool } = require("../config/db");
 const { redis } = require("../config/redis");
 const processorService = require("./processorService");
@@ -118,43 +119,56 @@ const createIntent = async ({ merchantId, amount, currency, idempotencyKey: iKey
 
 // ── confirmIntent ─────────────────────────────────────────────────────────────
 const confirmIntent = async ({ intentId, merchantId, paymentMethodId }) => {
-  const found = await pool.query(
-    `SELECT * FROM payment_intents WHERE id = $1 AND merchant_id = $2`,
+  // Atomically claim the intent so concurrent confirms cannot double-charge.
+  const locked = await pool.query(
+    `UPDATE payment_intents
+     SET status = 'processing', updated_at = NOW()
+     WHERE id = $1
+       AND merchant_id = $2
+       AND status = 'created'
+       AND expires_at > NOW()
+     RETURNING *`,
     [intentId, merchantId]
   );
 
-  if (found.rows.length === 0) {
-    const err = new Error("Payment intent not found");
-    err.status = 404;
-    throw err;
-  }
+  if (locked.rows.length === 0) {
+    const found = await pool.query(
+      `SELECT status, expires_at FROM payment_intents WHERE id = $1 AND merchant_id = $2`,
+      [intentId, merchantId]
+    );
 
-  const intent = found.rows[0];
+    if (found.rows.length === 0) {
+      const err = new Error("Payment intent not found");
+      err.status = 404;
+      throw err;
+    }
 
-  const stateErrors = {
-    processing: "Payment is already being processed",
-    succeeded:  "Payment has already succeeded",
-    failed:     "Payment has already failed — create a new intent to retry",
-    cancelled:  "Payment intent has been cancelled",
-  };
+    const current = found.rows[0];
+    const stateErrors = {
+      processing: "Payment is already being processed",
+      succeeded:  "Payment has already succeeded",
+      failed:     "Payment has already failed — create a new intent to retry",
+      cancelled:  "Payment intent has been cancelled",
+    };
 
-  if (stateErrors[intent.status]) {
-    const err = new Error(stateErrors[intent.status]);
+    if (stateErrors[current.status]) {
+      const err = new Error(stateErrors[current.status]);
+      err.status = 409;
+      throw err;
+    }
+
+    if (new Date() > new Date(current.expires_at)) {
+      const err = new Error("Payment intent has expired");
+      err.status = 409;
+      throw err;
+    }
+
+    const err = new Error("Payment intent could not be locked for processing");
     err.status = 409;
     throw err;
   }
 
-  if (new Date() > new Date(intent.expires_at)) {
-    const err = new Error("Payment intent has expired");
-    err.status = 409;
-    throw err;
-  }
-
-  // Lock against duplicate confirms
-  await pool.query(
-    `UPDATE payment_intents SET status = 'processing', updated_at = NOW() WHERE id = $1`,
-    [intentId]
-  );
+  const intent = locked.rows[0];
 
   const processorResult = await processorService.charge(
     intent.amount,
@@ -218,25 +232,33 @@ const confirmIntent = async ({ intentId, merchantId, paymentMethodId }) => {
   // Only enqueue if merchant has set a webhook URL
   if (webhookUrl) {
     const eventType = finalStatus === "succeeded" ? "payment.succeeded" : "payment.failed";
+    const eventId = `evt_${crypto.randomUUID().replace(/-/g, "")}`;
+    const createdAt = new Date().toISOString();
 
-    await webhookQueue.add("deliver", {
-      merchantId,
-      paymentIntentId: intentId,
-      eventType,
-      webhookUrl,
-      data: {
-        id:         intentId,
-        amount:     intent.amount,
-        currency:   intent.currency,
-        status:     finalStatus,
-        gatewayRef: processorResult.success ? processorResult.gatewayRef : null,
-        failureCode: processorResult.success ? null : processorResult.failureCode,
-        transaction: {
-          id:     transaction.id,
-          status: finalStatus,
+    await webhookQueue.add(
+      "deliver",
+      {
+        eventId,
+        createdAt,
+        merchantId,
+        paymentIntentId: intentId,
+        eventType,
+        webhookUrl,
+        data: {
+          id:         intentId,
+          amount:     intent.amount,
+          currency:   intent.currency,
+          status:     finalStatus,
+          gatewayRef: processorResult.success ? processorResult.gatewayRef : null,
+          failureCode: processorResult.success ? null : processorResult.failureCode,
+          transaction: {
+            id:     transaction.id,
+            status: finalStatus,
+          },
         },
       },
-    });
+      { jobId: eventId }
+    );
   }
 
   return {
@@ -247,33 +269,38 @@ const confirmIntent = async ({ intentId, merchantId, paymentMethodId }) => {
 
 // ── cancelIntent ──────────────────────────────────────────────────────────────
 const cancelIntent = async ({ intentId, merchantId }) => {
-  const found = await pool.query(
-    `SELECT * FROM payment_intents WHERE id = $1 AND merchant_id = $2`,
+  // Atomically transition from 'created' so cancel cannot race with confirm.
+  const result = await pool.query(
+    `UPDATE payment_intents
+     SET status = 'cancelled', updated_at = NOW()
+     WHERE id = $1
+       AND merchant_id = $2
+       AND status = 'created'
+     RETURNING *`,
     [intentId, merchantId]
   );
 
-  if (found.rows.length === 0) {
-    const err = new Error("Payment intent not found");
-    err.status = 404;
-    throw err;
-  }
+  if (result.rows.length === 0) {
+    const found = await pool.query(
+      `SELECT status FROM payment_intents WHERE id = $1 AND merchant_id = $2`,
+      [intentId, merchantId]
+    );
 
-  const intent = found.rows[0];
+    if (found.rows.length === 0) {
+      const err = new Error("Payment intent not found");
+      err.status = 404;
+      throw err;
+    }
 
-  if (intent.status !== "created") {
-    const err = new Error(`Cannot cancel a payment intent with status '${intent.status}'`);
+    const err = new Error(`Cannot cancel a payment intent with status '${found.rows[0].status}'`);
     err.status = 409;
     throw err;
   }
 
-  const result = await pool.query(
-    `UPDATE payment_intents SET status = 'cancelled', updated_at = NOW() WHERE id = $1 RETURNING *`,
-    [intentId]
-  );
+  const cancelledIntent = result.rows[0];
+  await redis.del(idempotencyRedisKey(merchantId, cancelledIntent.idempotency_key));
 
-  await redis.del(idempotencyRedisKey(merchantId, intent.idempotency_key));
-
-  return formatIntent(result.rows[0]);
+  return formatIntent(cancelledIntent);
 };
 
 // ── listIntents ───────────────────────────────────────────────────────────────

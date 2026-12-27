@@ -1,4 +1,9 @@
 const authService = require("../services/authService");
+const {
+  AUTH_COOKIE_NAME,
+  getAuthCookieOptions,
+  getClearCookieOptions,
+} = require("../utils/cookies");
 
 const register = async (req, res, next) => {
   try {
@@ -30,11 +35,17 @@ const login = async (req, res, next) => {
     if (typeof email !== "string" || !email.trim() || typeof password !== "string" || !password) {
       return res.status(400).json({ error: "email and password must be non-empty strings" });
     }
-    const result = await authService.login({ email, password });
-    res.status(200).json(result);
+    const { token, merchant } = await authService.login({ email, password });
+    res.cookie(AUTH_COOKIE_NAME, token, getAuthCookieOptions());
+    res.status(200).json({ merchant });
   } catch (error) {
     next(error);
   }
 };
 
-module.exports = { register, login };
+const logout = (req, res) => {
+  res.clearCookie(AUTH_COOKIE_NAME, getClearCookieOptions());
+  res.status(200).json({ message: "Logged out successfully" });
+};
+
+module.exports = { register, login, logout };
